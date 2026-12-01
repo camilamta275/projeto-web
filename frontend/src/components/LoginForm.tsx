@@ -39,13 +39,24 @@ export function LoginForm() {
   const { register, handleSubmit, setValue, formState: { errors, isSubmitting } } = useForm({
     schema: loginSchema,
   })
-  const { login } = useAuthStore()
+  const { login, verifyOtp, cancelMfa, pendingMfa, isLoading } = useAuthStore()
   const router = useRouter()
   const toast = useToast()
+  const [otp, setOtp] = React.useState('')
 
   const onSubmit = async (data: { email: string; password: string }) => {
     try {
-      await login(data.email, data.password)
+      const { mfaRequired } = await login(data.email, data.password)
+      if (mfaRequired) {
+        setOtp('')
+        toast({
+          title: 'Verificação necessária',
+          description: 'Enviamos um código de 6 dígitos para o seu e-mail.',
+          status: 'info',
+          duration: 5000,
+        })
+        return
+      }
       toast({
         title: 'Login realizado!',
         description: 'Redirecionando...',
@@ -64,9 +75,69 @@ export function LoginForm() {
     }
   }
 
+  const onVerify = async (e: React.FormEvent) => {
+    e.preventDefault()
+    try {
+      await verifyOtp(otp)
+      toast({ title: 'Login realizado!', status: 'success', duration: 2000 })
+      router.push('/dashboard')
+    } catch (error) {
+      toast({
+        title: 'Código inválido',
+        description: error instanceof Error ? error.message : 'Não foi possível verificar o código',
+        status: 'error',
+        duration: 4000,
+        isClosable: true,
+      })
+    }
+  }
+
   const fillDemo = (email: string, senha: string) => {
     setValue('email', email)
     setValue('password', senha)
+  }
+
+  if (pendingMfa) {
+    return (
+      <Box maxW="md" mx="auto" py={12}>
+        <form onSubmit={onVerify}>
+          <VStack spacing={6}>
+            <VStack spacing={2} textAlign="center">
+              <Heading size="lg">Verificação em duas etapas</Heading>
+              <Text color="gray.500">
+                Digite o código de 6 dígitos enviado para {pendingMfa.destination || 'o seu e-mail'}.
+              </Text>
+            </VStack>
+            <FormControl>
+              <FormLabel>Código</FormLabel>
+              <Input
+                value={otp}
+                onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                placeholder="000000"
+                textAlign="center"
+                letterSpacing="0.4em"
+                autoFocus
+              />
+            </FormControl>
+            <Button
+              type="submit"
+              colorScheme="primary"
+              width="100%"
+              isLoading={isLoading}
+              isDisabled={otp.length !== 6}
+            >
+              Verificar
+            </Button>
+            <Button variant="ghost" size="sm" onClick={cancelMfa}>
+              Voltar
+            </Button>
+          </VStack>
+        </form>
+      </Box>
+    )
   }
 
   return (

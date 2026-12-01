@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { Usuario } from '@/types'
 import { api, ApiError } from '@/lib/api'
+import { getDeviceIdForLogin, DEVICE_NAME } from '@/lib/device'
 
 const MOCK_SESSION_KEY = 'fiscalize_mock_user'
 
@@ -77,9 +78,12 @@ interface AuthState {
   isLoading: boolean
   sessionChecked: boolean
   error: string | null
+  pendingMfa: { challengeToken: string; destination: string; deviceId: string } | null
 
   register: (nome: string, email: string, senha: string) => Promise<void>
-  login: (email: string, senha: string) => Promise<void>
+  login: (email: string, senha: string) => Promise<{ mfaRequired: boolean }>
+  verifyOtp: (code: string) => Promise<void>
+  cancelMfa: () => void
   logout: () => Promise<void>
   fetchMe: () => Promise<void>
   setUsuario: (usuario: Usuario | null) => void
@@ -91,6 +95,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   isLoading: false,
   sessionChecked: false,
   error: null,
+  pendingMfa: null,
 
   register: async (nome: string, email: string, senha: string) => {
     set({ isLoading: true, error: null })
@@ -109,8 +114,27 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ isLoading: true, error: null })
     try {
       // Tenta backend real primeiro (contas registradas)
+      let backendError: ApiError | null = null
       try {
-        const { data } = await api.post('/auth/login', { email, senha })
+        const deviceId = getDeviceIdForLogin(email)
+        const { data } = await api.post('/auth/login', {
+          email,
+          senha,
+          deviceId,
+          deviceName: DEVICE_NAME,
+        })
+        if (data.mfaRequired) {
+          // Dispositivo novo: o backend enviou um código OTP por e-mail.
+          set({
+            isLoading: false,
+            pendingMfa: {
+              challengeToken: String(data.challengeToken),
+              destination: String(data.destination ?? ''),
+              deviceId,
+            },
+          })
+          return { mfaRequired: true }
+        }
         if (typeof window === 'undefined' || !data.token) {
           throw new ApiError('Servidor não retornou token de autenticação', 500)
         }
@@ -121,14 +145,27 @@ export const useAuthStore = create<AuthState>((set) => ({
           isAuthenticated: true,
           isLoading: false,
           sessionChecked: true,
+          pendingMfa: null,
         })
-        return
-      } catch {
+        return { mfaRequired: false }
+      } catch (err) {
         // Continua para usuários de teste (Gestor/Admin/Cidadão mock)
+        backendError = err instanceof ApiError ? err : new ApiError('Erro inesperado.')
+        console.error('[auth] login no backend falhou:', backendError.statusCode, backendError.message)
       }
 
       const mock = MOCK_USUARIOS.find((u) => u.email === email)
       if (!mock || senha !== MOCK_PASSWORD) {
+        // Só diz "senha incorreta" se o backend realmente respondeu 401.
+        // Rede/CORS/5xx/403 não podem ser mascarados como credencial inválida.
+        if (backendError && backendError.statusCode !== 401) {
+          throw new ApiError(
+            backendError.statusCode
+              ? `Falha no servidor (${backendError.statusCode}): ${backendError.message}`
+              : 'Não foi possível conectar ao servidor. Verifique NEXT_PUBLIC_API_URL/CORS ou tente novamente.',
+            backendError.statusCode
+          )
+        }
         throw new ApiError('E-mail ou senha incorretos', 401)
       }
 
@@ -141,7 +178,9 @@ export const useAuthStore = create<AuthState>((set) => ({
         isAuthenticated: true,
         isLoading: false,
         sessionChecked: true,
+        pendingMfa: null,
       })
+      return { mfaRequired: false }
     } catch (error) {
       const message =
         error instanceof ApiError && error.statusCode === 401
@@ -154,6 +193,39 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
+  verifyOtp: async (code: string) => {
+    const pending = useAuthStore.getState().pendingMfa
+    if (!pending) {
+      throw new Error('Nenhuma verificação em andamento. Faça login novamente.')
+    }
+    set({ isLoading: true, error: null })
+    try {
+      const { data } = await api.post('/auth/2fa/verify', {
+        challengeToken: pending.challengeToken,
+        code,
+        deviceId: pending.deviceId,
+      })
+      if (typeof window === 'undefined' || !data.token) {
+        throw new ApiError('Servidor não retornou token de autenticação', 500)
+      }
+      localStorage.setItem('token', data.token)
+      clearMockSession()
+      set({
+        usuario: mapUsuario(data),
+        isAuthenticated: true,
+        isLoading: false,
+        sessionChecked: true,
+        pendingMfa: null,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Código inválido'
+      set({ error: message, isLoading: false })
+      throw new Error(message)
+    }
+  },
+
+  cancelMfa: () => set({ pendingMfa: null, error: null }),
+
   logout: async () => {
     clearMockSession()
     if (typeof window !== 'undefined') {
@@ -164,7 +236,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     } catch {
       // ignora — sessão mock ou token já inválido
     } finally {
-      set({ usuario: null, isAuthenticated: false, error: null })
+      set({ usuario: null, isAuthenticated: false, error: null, pendingMfa: null })
     }
   },
 
