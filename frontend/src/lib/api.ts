@@ -31,6 +31,7 @@ function shouldSkipGlobalUnauthorizedHandler(requestUrl: string): boolean {
   return (
     requestUrl.includes('/auth/login') ||
     requestUrl.includes('/auth/register') ||
+    requestUrl.includes('/auth/2fa') ||
     requestUrl.includes('/auth/me') ||
     requestUrl.includes('/auth/logout')
   );
